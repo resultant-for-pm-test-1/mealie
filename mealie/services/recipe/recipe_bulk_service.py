@@ -40,9 +40,16 @@ class RecipeBulkActionsService(BaseService):
         exports_deleted = 0
         for export in all_exports:
             try:
-                Path(export.path).unlink(missing_ok=True)
+                # An export whose file another purge already removed is not counted for this purge.
+                file_removed_here = True
+                try:
+                    Path(export.path).unlink()
+                except FileNotFoundError:
+                    file_removed_here = False
+
                 self.repos.group_exports.delete(export.id)
-                exports_deleted += 1
+                if file_removed_here:
+                    exports_deleted += 1
             except Exception as e:
                 self.logger.error(f"Failed to delete export {export.id}")
                 self.logger.error(e)
@@ -54,7 +61,10 @@ class RecipeBulkActionsService(BaseService):
 
         for match in group.directory.glob("**/export/*zip"):
             if match.is_file():
-                match.unlink()
+                try:
+                    match.unlink()
+                except FileNotFoundError:
+                    continue  # another purge removed it first
                 exports_deleted += 1
 
         return exports_deleted
