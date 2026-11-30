@@ -1,5 +1,12 @@
 import { BaseAPI } from "../base/base-clients";
-import type { AssignCategories, AssignSettings, AssignTags, DeleteRecipes, ExportRecipes } from "~/lib/api/types/recipe";
+import type {
+  AssignCategories,
+  AssignSettings,
+  AssignTags,
+  BulkActionResult,
+  DeleteRecipes,
+  ExportRecipes,
+} from "~/lib/api/types/recipe";
 import type { GroupDataExport } from "~/lib/api/types/group";
 
 // Many bulk actions return nothing
@@ -23,15 +30,15 @@ export class BulkActionsAPI extends BaseAPI {
   }
 
   async bulkCategorize(payload: AssignCategories) {
-    return await this.requests.post<BulkActionResponse>(routes.bulkCategorize, payload);
+    return await this.requests.post<BulkActionResult>(routes.bulkCategorize, payload);
   }
 
   async bulkSetSettings(payload: AssignSettings) {
-    return await this.requests.post<BulkActionResponse>(routes.bulkSettings, payload);
+    return await this.requests.post<BulkActionResult>(routes.bulkSettings, payload);
   }
 
   async bulkTag(payload: AssignTags) {
-    return await this.requests.post<BulkActionResponse>(routes.bulkTag, payload);
+    return await this.requests.post<BulkActionResult>(routes.bulkTag, payload);
   }
 
   async bulkDelete(payload: DeleteRecipes) {

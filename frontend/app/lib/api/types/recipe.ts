@@ -23,6 +23,14 @@ export interface CategoryDraft {
   slug?: string | null;
   recipeCount?: number;
 }
+export interface BulkActionFailure {
+  slug: string;
+  name: string;
+}
+export interface BulkActionResult {
+  updated?: number;
+  failed?: BulkActionFailure[];
+}
 export interface AssignSettings {
   recipes: string[];
   settings: RecipeSettings;

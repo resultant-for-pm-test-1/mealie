@@ -16,6 +16,7 @@ from mealie.schema.recipe.recipe_bulk_actions import (
     AssignCategories,
     AssignSettings,
     AssignTags,
+    BulkActionResult,
     DeleteRecipes,
     ExportRecipes,
 )
@@ -48,24 +49,23 @@ class RecipeBulkActionsController(BaseUserController):
         if slugs and not self.recipe_service.can_update(slugs):
             raise forbidden("You do not have permission to edit all of these recipes.")
 
-    # TODO Should these actions return some success response?
-    @router.post("/tag")
+    @router.post("/tag", response_model=BulkActionResult)
     def bulk_tag_recipes(self, tag_data: AssignTags):
         self._require_can_update(tag_data.recipes)
         with _missing_recipes_as_404():
-            self.service.assign_tags(tag_data.recipes, tag_data.tags)
+            return self.service.assign_tags(tag_data.recipes, tag_data.tags)
 
-    @router.post("/settings")
+    @router.post("/settings", response_model=BulkActionResult)
     def bulk_settings_recipes(self, settings_data: AssignSettings):
         self._require_can_update(settings_data.recipes)
         with _missing_recipes_as_404():
-            self.service.set_settings(settings_data.recipes, settings_data.settings)
+            return self.service.set_settings(settings_data.recipes, settings_data.settings)
 
-    @router.post("/categorize")
+    @router.post("/categorize", response_model=BulkActionResult)
     def bulk_categorize_recipes(self, assign_cats: AssignCategories):
         self._require_can_update(assign_cats.recipes)
         with _missing_recipes_as_404():
-            self.service.assign_categories(assign_cats.recipes, assign_cats.categories)
+            return self.service.assign_categories(assign_cats.recipes, assign_cats.categories)
 
     @router.post("/delete")
     def bulk_delete_recipes(self, delete_recipes: DeleteRecipes):
