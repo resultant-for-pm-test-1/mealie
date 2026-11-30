@@ -9,6 +9,7 @@ from pydantic import UUID4
 from mealie.core.dependencies.dependencies import get_temporary_zip_path
 from mealie.core.exceptions import NoEntryFound, PermissionDenied
 from mealie.core.security import create_file_token
+from mealie.db.models.recipe.recipe import RecipeModel
 from mealie.routes._base import BaseUserController, controller
 from mealie.routes._base.permissions import forbidden, not_found
 from mealie.schema.group.group_exports import GroupDataExport
@@ -16,6 +17,7 @@ from mealie.schema.recipe.recipe_bulk_actions import (
     AssignCategories,
     AssignSettings,
     AssignTags,
+    BulkActionResult,
     DeleteRecipes,
     ExportRecipes,
 )
@@ -44,28 +46,35 @@ class RecipeBulkActionsController(BaseUserController):
     def recipe_service(self) -> RecipeService:
         return RecipeService(self.repos, self.user, self.household, self.translator)
 
-    def _require_can_update(self, slugs: list[str]) -> None:
-        if slugs and not self.recipe_service.can_update(slugs):
-            raise forbidden("You do not have permission to edit all of these recipes.")
+    def _uneditable(self, slugs: list[str]) -> set[str]:
+        """
+        Slugs of the selected recipes this user cannot edit; the bulk action reports them as failed.
 
-    # TODO Should these actions return some success response?
-    @router.post("/tag")
+        Slugs that match no recipe in the group are left out, so the bulk action still answers 404 for them.
+        """
+        in_group = self.repos.session.query(RecipeModel.slug).filter(
+            RecipeModel.slug.in_(slugs), RecipeModel.group_id == self.user.group_id
+        )
+        return {slug for (slug,) in in_group if not self.recipe_service.can_update([slug])}
+
+    @router.post("/tag", response_model=BulkActionResult)
     def bulk_tag_recipes(self, tag_data: AssignTags):
-        self._require_can_update(tag_data.recipes)
         with _missing_recipes_as_404():
-            self.service.assign_tags(tag_data.recipes, tag_data.tags)
+            return self.service.assign_tags(tag_data.recipes, tag_data.tags, self._uneditable(tag_data.recipes))
 
-    @router.post("/settings")
+    @router.post("/settings", response_model=BulkActionResult)
     def bulk_settings_recipes(self, settings_data: AssignSettings):
-        self._require_can_update(settings_data.recipes)
         with _missing_recipes_as_404():
-            self.service.set_settings(settings_data.recipes, settings_data.settings)
+            return self.service.set_settings(
+                settings_data.recipes, settings_data.settings, self._uneditable(settings_data.recipes)
+            )
 
-    @router.post("/categorize")
+    @router.post("/categorize", response_model=BulkActionResult)
     def bulk_categorize_recipes(self, assign_cats: AssignCategories):
-        self._require_can_update(assign_cats.recipes)
         with _missing_recipes_as_404():
-            self.service.assign_categories(assign_cats.recipes, assign_cats.categories)
+            return self.service.assign_categories(
+                assign_cats.recipes, assign_cats.categories, self._uneditable(assign_cats.recipes)
+            )
 
     @router.post("/delete")
     def bulk_delete_recipes(self, delete_recipes: DeleteRecipes):

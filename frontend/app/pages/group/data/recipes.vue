@@ -115,6 +115,36 @@
         </v-card-text>
       </v-card-text>
     </BaseDialog>
+
+    <!-- Bulk Edit Result Dialog -->
+    <BaseDialog
+      v-model="bulkResultDialog"
+      :title="$t('data-pages.recipes.bulk-result-title')"
+      :color="bulkResult?.color"
+      :icon="bulkResult?.color === 'success' ? $globals.icons.checkboxMarkedCircle : $globals.icons.alertCircle"
+    >
+      <v-card-text v-if="bulkResult">
+        <v-alert
+          :type="bulkResult.color"
+          variant="tonal"
+          class="mb-4"
+        >
+          {{ bulkResult.message }}
+        </v-alert>
+        <template v-if="bulkResult.failed.length">
+          <p class="text-subtitle-1 mb-2">
+            {{ $t('data-pages.recipes.bulk-result-failed-recipes') }}
+          </p>
+          <v-list density="compact">
+            <v-list-item
+              v-for="(name, index) in bulkResult.failed"
+              :key="index"
+              :title="name"
+            />
+          </v-list>
+        </template>
+      </v-card-text>
+    </BaseDialog>
     <section>
       <!-- Recipe Data Table -->
       <BaseCardSectionTitle
@@ -245,6 +275,7 @@ import RecipeOrganizerSelector from "~/components/Domain/Recipe/RecipeOrganizerS
 import { useUserApi } from "~/composables/api";
 import { useRecipes, allRecipes } from "~/composables/recipes";
 import type { RecipeSettings, RecipeSummary } from "~/lib/api/types/recipe";
+import type { BulkActionResult } from "~/lib/api/user/recipe-bulk-actions";
 import GroupExportData from "~/components/Domain/Group/GroupExportData.vue";
 import type { GroupDataExport } from "~/lib/api/types/group";
 import type { MenuItem } from "~/components/global/BaseOverflowButton.vue";
@@ -277,6 +308,34 @@ useSeoMeta({
 const { refreshRecipes } = useRecipes(true, true, false, `householdId=${auth.user.value?.householdId || ""}`);
 const selected = ref<RecipeSummary[]>([]);
 const search = ref("");
+
+const bulkResultDialog = ref(false);
+const bulkResult = ref<{ color: "success" | "warning" | "error"; message: string; failed: string[] } | null>(null);
+
+// Shows how many recipes a bulk tag, categorize or settings action updated and which recipes failed
+function showBulkResult(result: BulkActionResult | null) {
+  if (!result) {
+    return;
+  }
+
+  const updated = result.updated ?? 0;
+  const failed = (result.failed ?? []).map(recipe => recipe.name || recipe.slug);
+
+  if (updated === 0) {
+    bulkResult.value = { color: "error", message: i18n.t("data-pages.recipes.bulk-result-none-updated"), failed };
+  }
+  else if (failed.length > 0) {
+    bulkResult.value = {
+      color: "warning",
+      message: i18n.t("data-pages.recipes.bulk-result-partially-updated", { count: updated, failed: failed.length }),
+      failed,
+    };
+  }
+  else {
+    bulkResult.value = { color: "success", message: i18n.t("data-pages.recipes.bulk-result-updated", { count: updated }), failed };
+  }
+  bulkResultDialog.value = true;
+}
 
 function resetAll() {
   selected.value = [];
@@ -396,7 +455,8 @@ async function tagSelected() {
   loading.value = true;
 
   const recipes = selected.value.map(x => x.slug);
-  await api.bulk.bulkTag({ recipes, tags: toSetTags.value });
+  const { data } = await api.bulk.bulkTag({ recipes, tags: toSetTags.value });
+  showBulkResult(data);
   await refreshRecipes();
   resetAll();
 }
@@ -407,7 +467,8 @@ async function categorizeSelected() {
   loading.value = true;
 
   const recipes = selected.value.map(x => x.slug);
-  await api.bulk.bulkCategorize({ recipes, categories: toSetCategories.value });
+  const { data } = await api.bulk.bulkCategorize({ recipes, categories: toSetCategories.value });
+  showBulkResult(data);
   await refreshRecipes();
   resetAll();
 }
@@ -437,7 +498,8 @@ async function updateSettings() {
 
   const recipes = selected.value.map(x => x.slug);
 
-  await api.bulk.bulkSetSettings({ recipes, settings: recipeSettings });
+  const { data } = await api.bulk.bulkSetSettings({ recipes, settings: recipeSettings });
+  showBulkResult(data);
 
   await refreshRecipes();
   resetAll();

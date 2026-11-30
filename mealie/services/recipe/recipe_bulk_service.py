@@ -6,6 +6,7 @@ from mealie.core.exceptions import NoEntryFound, UnexpectedNone
 from mealie.repos.repository_factory import AllRepositories
 from mealie.schema.group.group_exports import GroupDataExport
 from mealie.schema.recipe import RecipeOut
+from mealie.schema.recipe.recipe_bulk_actions import BulkActionFailure, BulkActionResult
 from mealie.schema.recipe.recipe_organizers import CategoryDraft, TagDraft
 from mealie.schema.recipe.recipe_settings import RecipeSettings
 from mealie.schema.response.pagination import PaginationQuery
@@ -59,13 +60,22 @@ class RecipeBulkActionsService(BaseService):
 
         return exports_deleted
 
-    def _get_recipes(self, slugs: list[str]) -> list[RecipeOut]:
-        """Look up every recipe before any write, so a missing slug changes nothing."""
+    def _get_recipes(
+        self, slugs: list[str], blocked: set[str] | None = None
+    ) -> tuple[list[RecipeOut], list[BulkActionFailure]]:
+        """
+        Look up every recipe before any write, so a missing slug changes nothing.
+
+        Recipes in `blocked` (ones the user cannot edit) are not returned for editing; they come back as failures.
+        """
         recipes: list[RecipeOut] = []
+        failed: list[BulkActionFailure] = []
         missing: list[str] = []
         for slug in slugs:
             recipe = self.repos.recipes.get_one(slug)
-            if recipe is None:
+            if blocked and slug in blocked:
+                failed.append(BulkActionFailure(slug=slug, name=(recipe.name if recipe else None) or slug))
+            elif recipe is None:
                 missing.append(slug)
             else:
                 recipes.append(recipe)
@@ -73,10 +83,18 @@ class RecipeBulkActionsService(BaseService):
         if missing:
             raise NoEntryFound(f"Recipes not found: {', '.join(missing)}")
 
-        return recipes
+        return recipes, failed
 
-    def set_settings(self, recipes: list[str], settings: RecipeSettings) -> None:
-        for recipe in self._get_recipes(recipes):
+    @staticmethod
+    def _failure(recipe: RecipeOut) -> BulkActionFailure:
+        return BulkActionFailure(slug=recipe.slug, name=recipe.name or recipe.slug)
+
+    def set_settings(
+        self, recipes: list[str], settings: RecipeSettings, blocked: set[str] | None = None
+    ) -> BulkActionResult:
+        recipe_list, failed = self._get_recipes(recipes, blocked)
+        result = BulkActionResult(failed=failed)
+        for recipe in recipe_list:
             if recipe.settings is None:
                 raise UnexpectedNone(f"Failed to set settings for recipe {recipe.slug}, no settings found")
 
@@ -85,28 +103,53 @@ class RecipeBulkActionsService(BaseService):
 
             try:
                 self.repos.recipes.update(recipe.slug, recipe)
+                result.updated += 1
             except Exception as e:
                 self.logger.error(f"Failed to set settings for recipe {recipe.slug}")
                 self.logger.error(e)
+                result.failed.append(self._failure(recipe))
 
-    def assign_tags(self, recipes: list[str], tags: list[TagDraft]) -> None:
-        for recipe in self._get_recipes(recipes):
+        return result
+
+    def assign_tags(
+        self, recipes: list[str], tags: list[TagDraft], blocked: set[str] | None = None
+    ) -> BulkActionResult:
+        recipe_list, failed = self._get_recipes(recipes, blocked)
+        result = BulkActionResult(failed=failed)
+        for recipe in recipe_list:
             data = recipe.model_dump()
-            data["tags"] += [tag.model_dump() for tag in tags]
+            present = {(tag["id"] or tag["name"]) for tag in data["tags"]}
+            for tag in tags:
+                key = tag.id or tag.name
+                if key not in present:
+                    present.add(key)
+                    data["tags"].append(tag.model_dump())
 
             try:
                 self.repos.recipes.update(recipe.slug, data)
+                result.updated += 1
             except Exception as e:
                 self.logger.error(f"Failed to tag recipe {recipe.slug}")
                 self.logger.error(e)
+                result.failed.append(self._failure(recipe))
 
-    def assign_categories(self, recipes: list[str], categories: list[CategoryDraft]) -> None:
-        for recipe in self._get_recipes(recipes):
+        return result
+
+    def assign_categories(
+        self, recipes: list[str], categories: list[CategoryDraft], blocked: set[str] | None = None
+    ) -> BulkActionResult:
+        recipe_list, failed = self._get_recipes(recipes, blocked)
+        result = BulkActionResult(failed=failed)
+        for recipe in recipe_list:
             data = recipe.model_dump()
             data["recipe_category"] += [category.model_dump() for category in categories]
 
             try:
                 self.repos.recipes.update(recipe.slug, data)
+                result.updated += 1
             except Exception as e:
                 self.logger.error(f"Failed to categorize recipe {recipe.slug}")
                 self.logger.error(e)
+                result.failed.append(self._failure(recipe))
+
+        return result

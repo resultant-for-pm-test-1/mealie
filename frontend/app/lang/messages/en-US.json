@@ -1086,7 +1086,12 @@
       "categorize-recipes": "Categorize Recipes",
       "export-recipes": "Export Recipes",
       "delete-recipes": "Delete Recipes",
-      "source-unit-will-be-deleted": "Source Unit will be deleted"
+      "source-unit-will-be-deleted": "Source Unit will be deleted",
+      "bulk-result-title": "Bulk Edit Results",
+      "bulk-result-updated": "{count} recipe(s) updated.",
+      "bulk-result-partially-updated": "{count} recipe(s) updated. {failed} recipe(s) failed.",
+      "bulk-result-none-updated": "0 recipes updated. None of the selected recipes could be changed.",
+      "bulk-result-failed-recipes": "Recipes that failed"
     },
     "recipe-actions": {
       "recipe-actions-data": "Recipe Actions Data",

@@ -32,3 +32,13 @@ class AssignSettings(ExportBase):
 
 class DeleteRecipes(ExportBase):
     pass
+
+
+class BulkActionFailure(MealieModel):
+    slug: str
+    name: str
+
+
+class BulkActionResult(MealieModel):
+    updated: int = 0
+    failed: list[BulkActionFailure] = []
