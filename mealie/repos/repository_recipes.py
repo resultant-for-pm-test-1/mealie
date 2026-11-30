@@ -312,9 +312,25 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
 
         raise RuntimeError(f"Failed to resolve organizer '{name}' after {max_attempts} attempts")
 
+    def _query_one_for_update(self, match_value: str | int | UUID4) -> RecipeModel:
+        """Load one recipe, locking its row until the commit on a database that supports row locks.
+
+        A second update to the same recipe, possibly from another process, then waits for this one to commit
+        and loads the recipe, with its ingredients and instructions, as it was committed. The row is locked by
+        a statement of its own and loaded by a later one, so the load starts after the wait and reads the rows
+        the first update wrote. The load also refreshes a copy that this session read earlier.
+        SQLite has no row locks, and updates there are serialized by the recipe service.
+        """
+        fltr = self._filter_builder(**{self.primary_key: match_value})
+        if self.session.get_bind().dialect.name == "postgresql":
+            self.session.execute(sa.select(self.model.id).filter_by(**fltr).with_for_update())
+
+        query = self._query().filter_by(**fltr).execution_options(populate_existing=True)
+        return self.session.execute(query).unique().scalars().one()
+
     def update(self, match_value: str | int | UUID4, new_data: dict | RecipeOut | RecipeDraft) -> RecipeOut:  # type: ignore[override]
         new_data = new_data if isinstance(new_data, dict) else new_data.model_dump()
-        entry = self._query_one(match_value=match_value)
+        entry = self._query_one_for_update(match_value)
 
         if new_name := new_data.get("name"):
             new_data["slug"] = entry.slug if new_name == entry.name else create_recipe_slug(new_name)
