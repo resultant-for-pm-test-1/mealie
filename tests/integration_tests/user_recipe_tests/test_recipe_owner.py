@@ -387,17 +387,22 @@ def _recipe_locked_to_other_households(owner: TestUser) -> RecipeOut:
     return _create_recipe(owner, locked=False)
 
 
-def test_bulk_actions_reject_locked_recipe_of_other_user(api_client: TestClient, user_tuple: list[TestUser]):
+def test_bulk_actions_report_locked_recipe_of_other_user_as_failed(api_client: TestClient, user_tuple: list[TestUser]):
     owner, other_user = user_tuple
     recipe = _create_recipe(owner, locked=True)
 
     for route, payload in _bulk_action_payloads(recipe.slug):
         response = api_client.post(route, json=payload, headers=other_user.token)
-        assert response.status_code == 403, route
+        assert response.status_code == 200, route
+        body = response.json()
+        assert body["updated"] == 0, route
+        assert [item["slug"] for item in body["failed"]] == [recipe.slug], route
         _assert_recipe_unchanged(owner, recipe.slug)
 
 
-def test_bulk_actions_reject_whole_set_when_one_recipe_is_locked(api_client: TestClient, user_tuple: list[TestUser]):
+def test_bulk_actions_update_open_recipe_and_report_locked_recipe_as_failed(
+    api_client: TestClient, user_tuple: list[TestUser]
+):
     owner, other_user = user_tuple
     open_recipe = _create_recipe(owner, locked=False)
     locked_recipe = _create_recipe(owner, locked=True)
@@ -405,9 +410,17 @@ def test_bulk_actions_reject_whole_set_when_one_recipe_is_locked(api_client: Tes
     for route, payload in _bulk_action_payloads(open_recipe.slug):
         payload["recipes"] = [open_recipe.slug, locked_recipe.slug]
         response = api_client.post(route, json=payload, headers=other_user.token)
-        assert response.status_code == 403, route
-        _assert_recipe_unchanged(owner, open_recipe.slug)
+        assert response.status_code == 200, route
+        body = response.json()
+        assert body["updated"] == 1, route
+        assert [item["slug"] for item in body["failed"]] == [locked_recipe.slug], route
         _assert_recipe_unchanged(owner, locked_recipe.slug)
+
+        updated = owner.repos.recipes.get_one(open_recipe.slug)
+        assert updated and updated.settings
+        assert updated.tags or updated.recipe_category or updated.settings.public
+        owner.repos.recipes.delete(open_recipe.slug)
+        open_recipe = _create_recipe(owner, locked=False)
 
 
 @pytest.mark.parametrize("as_admin", [False, True])
@@ -431,14 +444,17 @@ def test_bulk_actions_accept_empty_set(api_client: TestClient, unique_user: Test
         assert response.status_code == 200, route
 
 
-def test_bulk_actions_reject_recipe_of_locked_other_household(
+def test_bulk_actions_report_recipe_of_locked_other_household_as_failed(
     api_client: TestClient, unique_user: TestUser, h2_user: TestUser
 ):
     recipe = _recipe_locked_to_other_households(unique_user)
 
     for route, payload in _bulk_action_payloads(recipe.slug):
         response = api_client.post(route, json=payload, headers=h2_user.token)
-        assert response.status_code == 403, route
+        assert response.status_code == 200, route
+        body = response.json()
+        assert body["updated"] == 0, route
+        assert [item["slug"] for item in body["failed"]] == [recipe.slug], route
         _assert_recipe_unchanged(unique_user, recipe.slug)
 
 
