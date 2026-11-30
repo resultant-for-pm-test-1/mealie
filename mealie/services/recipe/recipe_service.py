@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from shutil import copytree, rmtree
@@ -50,6 +53,39 @@ MAX_RECIPE_ZIP_SIZE = 100 * 1024**2
 MAX_RECIPE_ZIP_ENTRIES = 100
 
 RECIPE_CREATED_EVENT_SUBJECT = "recipe.recipe-created"
+
+
+class _RecipeUpdateLocks:
+    """Lets only one update to a given recipe run at a time within this process.
+
+    An update loads the recipe and then replaces its ingredient and instruction lists. Two updates that
+    overlap would each replace the lists from a stale load, and the recipe would end up with both sets of rows.
+    A lock is kept only while an update to that recipe is running or waiting, so the registry does not grow.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[UUID, tuple[threading.Lock, int]] = {}
+
+    @contextmanager
+    def hold(self, recipe_id: UUID) -> Iterator[None]:
+        with self._guard:
+            lock, users = self._locks.get(recipe_id, (threading.Lock(), 0))
+            self._locks[recipe_id] = (lock, users + 1)
+
+        try:
+            with lock:
+                yield
+        finally:
+            with self._guard:
+                lock, users = self._locks[recipe_id]
+                if users == 1:
+                    del self._locks[recipe_id]
+                else:
+                    self._locks[recipe_id] = (lock, users - 1)
+
+
+_recipe_update_locks = _RecipeUpdateLocks()
 
 
 class RecipeServiceBase(BaseService):
@@ -722,6 +758,10 @@ class RecipeService(RecipeServiceBase):
         return update_data
 
     def update_one(self, slug_or_id: str | UUID, update_data: RecipeDraft) -> RecipeOut:
+        with _recipe_update_locks.hold(self.get_one(slug_or_id).id):
+            return self._update_one(slug_or_id, update_data)
+
+    def _update_one(self, slug_or_id: str | UUID, update_data: RecipeDraft) -> RecipeOut:
         recipe = self._pre_update_check(slug_or_id, update_data)
 
         # A PUT replaces the whole recipe, so a body that omits the name would blank it out.
@@ -762,6 +802,10 @@ class RecipeService(RecipeServiceBase):
         return None
 
     def patch_one(self, slug_or_id: str | UUID, patch_data: RecipeDraft) -> RecipeOut:
+        with _recipe_update_locks.hold(self.get_one(slug_or_id).id):
+            return self._patch_one(slug_or_id, patch_data)
+
+    def _patch_one(self, slug_or_id: str | UUID, patch_data: RecipeDraft) -> RecipeOut:
         recipe = self._pre_update_check(slug_or_id, patch_data)
 
         new_data = self.group_recipes.patch(recipe.slug, patch_data.model_dump(exclude_unset=True))
