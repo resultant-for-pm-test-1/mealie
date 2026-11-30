@@ -1,3 +1,4 @@
+import tempfile
 from collections.abc import Generator
 from pathlib import Path
 
@@ -6,8 +7,11 @@ import sqlalchemy
 from fastapi.testclient import TestClient
 
 from mealie.core.dependencies.dependencies import validate_file_token
+from mealie.core.exceptions import UnexpectedNone
+from mealie.repos.repository_group import RepositoryGroup
 from mealie.schema.recipe.recipe_bulk_actions import ExportTypes
 from mealie.schema.recipe.recipe_organizers import CategorySave, TagSave
+from mealie.services.recipe.recipe_bulk_service import RecipeBulkActionsService
 from tests import utils
 from tests.utils import api_routes
 from tests.utils.factories import random_string
@@ -155,3 +159,103 @@ def test_bulk_export_recipes(api_client: TestClient, unique_user: TestUser, ten_
 
     response_data = response.json()
     assert len(response_data) == 0
+
+
+def _purge_service(user: TestUser) -> RecipeBulkActionsService:
+    group = user.repos.groups.get_one(user.group_id)
+    assert group
+    private_user = user.repos.users.get_one(user.user_id)
+    assert private_user
+    return RecipeBulkActionsService(user.repos, private_user, group)
+
+
+def _create_exports(user: TestUser, count: int) -> list[Path]:
+    service = _purge_service(user)
+    for _ in range(count):
+        with tempfile.NamedTemporaryFile() as tmpfile:
+            service.export_recipes(Path(tmpfile.name), [])
+
+    paths = [Path(export.path) for export in service.get_exports()]
+    assert len(paths) == count
+    return paths
+
+
+def test_purge_exports_reports_number_deleted(api_client: TestClient, unique_user_fn_scoped: TestUser):
+    paths = _create_exports(unique_user_fn_scoped, 3)
+
+    response = api_client.delete(api_routes.recipes_bulk_actions_export_purge, headers=unique_user_fn_scoped.token)
+
+    assert response.status_code == 200
+    assert response.json()["message"] == "3 exports deleted"
+    assert not any(path.exists() for path in paths)
+
+
+def test_purge_exports_reports_zero_when_no_exports(api_client: TestClient, unique_user_fn_scoped: TestUser):
+    response = api_client.delete(api_routes.recipes_bulk_actions_export_purge, headers=unique_user_fn_scoped.token)
+
+    assert response.status_code == 200
+    assert response.json()["message"] == "0 exports deleted"
+
+
+def test_purge_exports_reports_failure_without_count_when_group_not_found(
+    api_client: TestClient, unique_user_fn_scoped: TestUser, monkeypatch: pytest.MonkeyPatch
+):
+    _create_exports(unique_user_fn_scoped, 2)
+
+    # The group lookup that purge_exports makes after listing the exports finds nothing.
+    listed = {"done": False}
+    original_get_exports = RecipeBulkActionsService.get_exports
+    original_get_one = RepositoryGroup.get_one
+
+    def get_exports_then_flag(self: RecipeBulkActionsService):
+        exports = original_get_exports(self)
+        listed["done"] = True
+        return exports
+
+    def get_one_missing_after_listing(self: RepositoryGroup, *args, **kwargs):
+        if listed["done"]:
+            return None
+        return original_get_one(self, *args, **kwargs)
+
+    monkeypatch.setattr(RecipeBulkActionsService, "get_exports", get_exports_then_flag)
+    monkeypatch.setattr(RepositoryGroup, "get_one", get_one_missing_after_listing)
+
+    # The test client re-raises the server error, so the failure is the existing UnexpectedNone,
+    # raised instead of a response that carries a count.
+    with pytest.raises(UnexpectedNone, match="no group found"):
+        api_client.delete(api_routes.recipes_bulk_actions_export_purge, headers=unique_user_fn_scoped.token)
+
+
+def test_purge_exports_does_not_count_export_removed_by_another_purge(
+    api_client: TestClient, unique_user_fn_scoped: TestUser, monkeypatch: pytest.MonkeyPatch
+):
+    paths = _create_exports(unique_user_fn_scoped, 3)
+    original_get_exports = RecipeBulkActionsService.get_exports
+
+    def get_exports_then_other_purge_removes_a_file(self: RecipeBulkActionsService):
+        exports = original_get_exports(self)
+        paths[0].unlink()  # another purge deletes this export's file after this purge listed it
+        return exports
+
+    monkeypatch.setattr(RecipeBulkActionsService, "get_exports", get_exports_then_other_purge_removes_a_file)
+
+    response = api_client.delete(api_routes.recipes_bulk_actions_export_purge, headers=unique_user_fn_scoped.token)
+
+    assert response.status_code == 200
+    assert response.json()["message"] == "2 exports deleted"
+
+
+def test_purge_exports_reports_zero_when_every_delete_fails(
+    api_client: TestClient, unique_user_fn_scoped: TestUser, monkeypatch: pytest.MonkeyPatch
+):
+    _create_exports(unique_user_fn_scoped, 2)
+
+    def failing_delete(*args, **kwargs):
+        raise RuntimeError("delete failed")
+
+    monkeypatch.setattr(type(unique_user_fn_scoped.repos.group_exports), "delete", failing_delete)
+
+    response = api_client.delete(api_routes.recipes_bulk_actions_export_purge, headers=unique_user_fn_scoped.token)
+
+    assert response.status_code == 200
+    assert response.json()["message"] == "0 exports deleted"
