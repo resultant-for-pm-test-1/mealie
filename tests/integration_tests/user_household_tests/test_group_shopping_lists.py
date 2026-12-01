@@ -1748,3 +1748,272 @@ def test_shopping_lists_add_recipe_from_other_group_is_rejected(
     persisted = utils.assert_deserialize(response, 200)
     assert persisted["recipeReferences"] == []
     assert persisted["listItems"] == []
+
+
+# --- removing a recipe also removes the ingredients of the recipes nested inside it ---
+
+
+def _nested_food(unique_user: TestUser):
+    return unique_user.repos.ingredient_foods.create(
+        IngredientFoodSave(name=random_string(10), group_id=unique_user.group_id)
+    )
+
+
+def _nested_recipe(unique_user: TestUser, ingredients: list[RecipeIngredient]) -> RecipeOut:
+    return unique_user.repos.recipes.create(
+        RecipeDraft(
+            name=random_string(10),
+            user_id=unique_user.user_id,
+            group_id=unique_user.group_id,
+            recipe_ingredient=ingredients,
+        )
+    )
+
+
+def _nested_add(api_client: TestClient, unique_user: TestUser, list_id, recipe: RecipeOut) -> None:
+    response = api_client.post(
+        api_routes.households_shopping_lists_item_id_recipe(list_id),
+        json=utils.jsonify([ShoppingListAddRecipeParamsBulk(recipe_id=recipe.id).model_dump()]),
+        headers=unique_user.token,
+    )
+    utils.assert_deserialize(response, 200)
+
+
+def _nested_remove(api_client: TestClient, unique_user: TestUser, list_id, recipe: RecipeOut) -> None:
+    response = api_client.post(
+        api_routes.households_shopping_lists_item_id_recipe_recipe_id_delete(list_id, recipe.id),
+        headers=unique_user.token,
+    )
+    utils.assert_deserialize(response, 200)
+
+
+def _nested_get_list(api_client: TestClient, unique_user: TestUser, list_id) -> dict:
+    response = api_client.get(api_routes.households_shopping_lists_item_id(list_id), headers=unique_user.token)
+    return utils.assert_deserialize(response, 200)
+
+
+def _nested_items_for(list_json: dict, food) -> list[dict]:
+    return [item for item in list_json["listItems"] if food.name in (item["note"] or "")]
+
+
+def _nested_ingredient(food, quantity: float) -> RecipeIngredient:
+    return RecipeIngredient(note=f"ingredient {food.name}", food=food, quantity=quantity)
+
+
+def test_shopping_list_remove_recipe_removes_nested_recipe_ingredients(
+    api_client: TestClient, unique_user: TestUser, shopping_list: ShoppingListOut
+):
+    food_a, food_b = _nested_food(unique_user), _nested_food(unique_user)
+    recipe_b = _nested_recipe(unique_user, [_nested_ingredient(food_b, 2)])
+    recipe_a = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(food_a, 3), RecipeIngredient(note="nested recipe b", referenced_recipe=recipe_b)],
+    )
+
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+    assert len(_nested_get_list(api_client, unique_user, shopping_list.id)["listItems"]) == 2
+
+    _nested_remove(api_client, unique_user, shopping_list.id, recipe_a)
+
+    list_json = _nested_get_list(api_client, unique_user, shopping_list.id)
+    assert _nested_items_for(list_json, food_a) == []
+    assert _nested_items_for(list_json, food_b) == []
+    assert list_json["listItems"] == []
+
+
+def test_shopping_list_remove_recipe_removes_two_levels_of_nested_recipes(
+    api_client: TestClient, unique_user: TestUser, shopping_list: ShoppingListOut
+):
+    food_a, food_b, food_c = _nested_food(unique_user), _nested_food(unique_user), _nested_food(unique_user)
+    recipe_c = _nested_recipe(unique_user, [_nested_ingredient(food_c, 1)])
+    recipe_b = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(food_b, 2), RecipeIngredient(note="nested recipe c", referenced_recipe=recipe_c)],
+    )
+    recipe_a = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(food_a, 3), RecipeIngredient(note="nested recipe b", referenced_recipe=recipe_b)],
+    )
+
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+    assert len(_nested_get_list(api_client, unique_user, shopping_list.id)["listItems"]) == 3
+
+    _nested_remove(api_client, unique_user, shopping_list.id, recipe_a)
+
+    list_json = _nested_get_list(api_client, unique_user, shopping_list.id)
+    for food in (food_a, food_b, food_c):
+        assert _nested_items_for(list_json, food) == []
+    assert list_json["listItems"] == []
+
+
+def test_shopping_list_remove_recipe_once_from_two_drops_nested_ingredients_to_one_serving(
+    api_client: TestClient, unique_user: TestUser, shopping_list: ShoppingListOut
+):
+    food_a, food_b = _nested_food(unique_user), _nested_food(unique_user)
+    recipe_b = _nested_recipe(unique_user, [_nested_ingredient(food_b, 2)])
+    recipe_a = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(food_a, 3), RecipeIngredient(note="nested recipe b", referenced_recipe=recipe_b)],
+    )
+
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+
+    _nested_remove(api_client, unique_user, shopping_list.id, recipe_a)
+
+    list_json = _nested_get_list(api_client, unique_user, shopping_list.id)
+    [item_a] = _nested_items_for(list_json, food_a)
+    [item_b] = _nested_items_for(list_json, food_b)
+    assert item_a["quantity"] == 3
+    assert item_b["quantity"] == 2
+
+
+def test_shopping_list_remove_recipe_keeps_nested_recipe_added_on_its_own(
+    api_client: TestClient, unique_user: TestUser, shopping_list: ShoppingListOut
+):
+    food_a, food_b = _nested_food(unique_user), _nested_food(unique_user)
+    recipe_b = _nested_recipe(unique_user, [_nested_ingredient(food_b, 2)])
+    recipe_a = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(food_a, 3), RecipeIngredient(note="nested recipe b", referenced_recipe=recipe_b)],
+    )
+
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_b)
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+
+    _nested_remove(api_client, unique_user, shopping_list.id, recipe_a)
+
+    list_json = _nested_get_list(api_client, unique_user, shopping_list.id)
+    assert _nested_items_for(list_json, food_a) == []
+    [item_b] = _nested_items_for(list_json, food_b)
+    # B's own quantity (2) is still on the list; nothing here removes B's own add
+    assert item_b["quantity"] >= 2
+    assert [ref["recipeId"] for ref in list_json["recipeReferences"]] == [str(recipe_b.id)]
+
+
+def test_shopping_list_remove_recipe_keeps_checked_nested_ingredient(
+    api_client: TestClient, unique_user: TestUser, shopping_list: ShoppingListOut
+):
+    food_a, food_b = _nested_food(unique_user), _nested_food(unique_user)
+    recipe_b = _nested_recipe(unique_user, [_nested_ingredient(food_b, 2)])
+    recipe_a = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(food_a, 3), RecipeIngredient(note="nested recipe b", referenced_recipe=recipe_b)],
+    )
+
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+    [checked_item] = _nested_items_for(_nested_get_list(api_client, unique_user, shopping_list.id), food_b)
+    checked_item["checked"] = True
+    response = api_client.put(
+        api_routes.households_shopping_items_item_id(checked_item["id"]),
+        json=checked_item,
+        headers=unique_user.token,
+    )
+    utils.assert_deserialize(response, 200)
+
+    _nested_remove(api_client, unique_user, shopping_list.id, recipe_a)
+
+    list_json = _nested_get_list(api_client, unique_user, shopping_list.id)
+    assert _nested_items_for(list_json, food_a) == []
+    [item_b] = _nested_items_for(list_json, food_b)
+    assert item_b["id"] == checked_item["id"]
+    assert item_b["quantity"] == 2
+
+
+def test_shopping_list_remove_recipe_removes_recipe_nested_directly_and_through_another(
+    api_client: TestClient, unique_user: TestUser, shopping_list: ShoppingListOut
+):
+    food_a, food_b, food_c = _nested_food(unique_user), _nested_food(unique_user), _nested_food(unique_user)
+    recipe_c = _nested_recipe(unique_user, [_nested_ingredient(food_c, 1)])
+    recipe_b = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(food_b, 2), RecipeIngredient(note="nested recipe c", referenced_recipe=recipe_c)],
+    )
+    recipe_a = _nested_recipe(
+        unique_user,
+        [
+            _nested_ingredient(food_a, 3),
+            RecipeIngredient(note="nested recipe b", referenced_recipe=recipe_b),
+            RecipeIngredient(note="nested recipe c", referenced_recipe=recipe_c),
+        ],
+    )
+
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+
+    _nested_remove(api_client, unique_user, shopping_list.id, recipe_a)
+
+    list_json = _nested_get_list(api_client, unique_user, shopping_list.id)
+    assert _nested_items_for(list_json, food_c) == []
+    assert list_json["listItems"] == []
+
+
+def test_shopping_list_remove_recipe_removes_ingredient_shared_with_nested_recipe(
+    api_client: TestClient, unique_user: TestUser, shopping_list: ShoppingListOut
+):
+    shared_food = _nested_food(unique_user)
+    recipe_b = _nested_recipe(unique_user, [_nested_ingredient(shared_food, 2)])
+    recipe_a = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(shared_food, 1), RecipeIngredient(note="nested recipe b", referenced_recipe=recipe_b)],
+    )
+
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+
+    _nested_remove(api_client, unique_user, shopping_list.id, recipe_a)
+
+    list_json = _nested_get_list(api_client, unique_user, shopping_list.id)
+    assert _nested_items_for(list_json, shared_food) == []
+    assert list_json["listItems"] == []
+
+
+def test_shopping_list_remove_recipe_keeps_checked_nested_ingredient_checked(
+    api_client: TestClient, unique_user: TestUser, shopping_list: ShoppingListOut
+):
+    food_a, food_b = _nested_food(unique_user), _nested_food(unique_user)
+    recipe_b = _nested_recipe(unique_user, [_nested_ingredient(food_b, 2)])
+    recipe_a = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(food_a, 3), RecipeIngredient(note="nested recipe b", referenced_recipe=recipe_b)],
+    )
+
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+    [checked_item] = _nested_items_for(_nested_get_list(api_client, unique_user, shopping_list.id), food_b)
+    checked_item["checked"] = True
+    response = api_client.put(
+        api_routes.households_shopping_items_item_id(checked_item["id"]),
+        json=checked_item,
+        headers=unique_user.token,
+    )
+    utils.assert_deserialize(response, 200)
+
+    _nested_remove(api_client, unique_user, shopping_list.id, recipe_a)
+
+    list_json = _nested_get_list(api_client, unique_user, shopping_list.id)
+    [item_b] = _nested_items_for(list_json, food_b)
+    assert item_b["checked"] is True
+
+
+def test_shopping_list_remove_recipe_once_keeps_nested_recipe_own_reference_and_remaining_serving(
+    api_client: TestClient, unique_user: TestUser, shopping_list: ShoppingListOut
+):
+    food_a, food_b = _nested_food(unique_user), _nested_food(unique_user)
+    recipe_b = _nested_recipe(unique_user, [_nested_ingredient(food_b, 2)])
+    recipe_a = _nested_recipe(
+        unique_user,
+        [_nested_ingredient(food_a, 3), RecipeIngredient(note="nested recipe b", referenced_recipe=recipe_b)],
+    )
+
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_b)
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+    _nested_add(api_client, unique_user, shopping_list.id, recipe_a)
+
+    _nested_remove(api_client, unique_user, shopping_list.id, recipe_a)
+
+    list_json = _nested_get_list(api_client, unique_user, shopping_list.id)
+    [item_a] = _nested_items_for(list_json, food_a)
+    [item_b] = _nested_items_for(list_json, food_b)
+    assert item_a["quantity"] == 3
+    # B's own quantity (2) is still on the list
+    assert item_b["quantity"] >= 2
+    refs = {ref["recipeId"]: ref["recipeQuantity"] for ref in list_json["recipeReferences"]}
+    assert refs == {str(recipe_a.id): 1, str(recipe_b.id): 1}
