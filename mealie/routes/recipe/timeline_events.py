@@ -23,6 +23,7 @@ from mealie.schema.recipe.request_helpers import UpdateImageResponse
 from mealie.schema.response.pagination import PaginationQuery
 from mealie.services import urls
 from mealie.services.event_bus_service.event_types import EventOperation, EventRecipeTimelineEventData, EventTypes
+from mealie.services.household_services.household_service import HouseholdService
 from mealie.services.recipe.recipe_data_service import RecipeDataService
 
 router = UserAPIRouter(route_class=MealieCrudRoute, prefix="/timeline/events")
@@ -145,8 +146,23 @@ class RecipeTimelineEventsController(BaseCrudController):
 
     @router.delete("/{item_id}", response_model=RecipeTimelineEventOut)
     def delete_one(self, item_id: UUID4):
-        self._check_event_belongs_to_user(item_id)
+        existing = self._check_event_belongs_to_user(item_id)
+        owner = self.repos.users.get_one(existing.user_id) if existing.user_id else None
+        owner_household = (
+            HouseholdService(
+                self.group_id,
+                owner.household_id,
+                get_repositories(self.session, group_id=self.group_id, household_id=owner.household_id),
+            )
+            if owner
+            else None
+        )
+        was_made = bool(owner and owner_household and owner_household.is_made_event(existing, owner.full_name))
+
         event = self.mixins.delete_one(item_id)
+        if was_made and owner_household:
+            owner_household.recalculate_last_made(event.recipe_id)
+
         if event.image_dir.exists():
             try:
                 shutil.rmtree(event.image_dir)
