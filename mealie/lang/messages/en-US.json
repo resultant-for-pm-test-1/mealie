@@ -65,6 +65,8 @@
     },
     "mealplan": {
         "no-recipes-match-your-rules": "No recipes match your rules",
+        "nothing-to-copy": "There is nothing to copy: no meals are planned in the source week",
+        "target-week-must-differ": "The target week must differ from the source week",
         "entry-type": {
             "breakfast": "breakfast",
             "lunch": "lunch",

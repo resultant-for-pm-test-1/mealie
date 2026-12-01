@@ -1,10 +1,10 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from pydantic import UUID4, BaseModel
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from mealie.db.models.household import GroupMealPlan
-from mealie.schema.meal_plan.new_meal import PlanEntryOut
+from mealie.schema.meal_plan.new_meal import WEEK_ENTRY_LENGTH, PlanEntryOut
 
 from .repository_generic import HouseholdRepositoryGeneric
 
@@ -25,6 +25,25 @@ class RepositoryMeals(HouseholdRepositoryGeneric[PlanEntryOut, GroupMealPlan]):
             GroupMealPlan.date == today,
             GroupMealPlan.end_date.is_(None),  # week entries aren't planned for a specific day
             GroupMealPlan.household_id == self.household_id,
+        )
+        plans = self.session.execute(stmt).scalars().all()
+        return [self.schema.model_validate(x) for x in plans]
+
+    def get_week_entries(self, week_start: date) -> list[PlanEntryOut]:
+        """Entries of this household for the seven days starting on `week_start`: day entries dated inside the week,
+        and week entries planned for exactly this week."""
+        if not self.household_id:
+            raise Exception("household_id not set")
+
+        week_end = week_start + WEEK_ENTRY_LENGTH
+        stmt = select(GroupMealPlan).filter(
+            GroupMealPlan.household_id == self.household_id,
+            or_(
+                and_(
+                    GroupMealPlan.end_date.is_(None), GroupMealPlan.date >= week_start, GroupMealPlan.date <= week_end
+                ),
+                and_(GroupMealPlan.date == week_start, GroupMealPlan.end_date == week_end),
+            ),
         )
         plans = self.session.execute(stmt).scalars().all()
         return [self.schema.model_validate(x) for x in plans]
