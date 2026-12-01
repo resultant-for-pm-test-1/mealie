@@ -168,6 +168,33 @@ class ShoppingListService:
         )
         return set(self.repos.session.execute(stmt).scalars().all())
 
+    def get_recipe_decrements(self, recipe_id: UUID4, recipe_decrement: float) -> dict[UUID4, float]:
+        """
+        Get how much scale to remove from `recipe_id` and from every recipe nested inside it, at any depth
+
+        A nested recipe is scaled like it was when it was added: by its ingredient quantity in its parent,
+        times the parent's scale. A recipe nested through more than one path adds up the scales of its paths.
+        """
+
+        decrements: dict[UUID4, float] = {recipe_id: recipe_decrement}
+
+        def add_nested(parent_id: UUID4, parent_decrement: float, path: frozenset[UUID4]) -> None:
+            stmt = select(RecipeIngredientModel.referenced_recipe_id, RecipeIngredientModel.quantity).where(
+                RecipeIngredientModel.recipe_id == parent_id,
+                RecipeIngredientModel.referenced_recipe_id.is_not(None),
+            )
+            for nested_id, quantity in self.repos.session.execute(stmt).all():
+                # a recipe can't be removed through itself
+                if nested_id in path:
+                    continue
+
+                nested_decrement = (quantity or 1) * parent_decrement
+                decrements[nested_id] = decrements.get(nested_id, 0) + nested_decrement
+                add_nested(nested_id, nested_decrement, path | {nested_id})
+
+        add_nested(recipe_id, recipe_decrement, frozenset({recipe_id}))
+        return decrements
+
     def restore_recipe_references(self, shopping_list_id: UUID4, recipe_ids: set[UUID4]) -> None:
         """
         Create or increase the list-level references for these recipes, based on the unchecked items
@@ -589,6 +616,9 @@ class ShoppingListService:
         if shopping_list is None:
             raise UnexpectedNone("Shopping list not found, cannot remove recipe ingredients")
 
+        # the recipe and every recipe nested inside it lose their share of the list
+        decrements = self.get_recipe_decrements(recipe_id, recipe_decrement)
+
         update_items: list[ShoppingListItemUpdateBulk] = []
         delete_items: list[UUID4] = []
         for item in shopping_list.list_items:
@@ -600,8 +630,10 @@ class ShoppingListService:
             found = False
 
             refs = cast(list[ShoppingListItemRecipeRefOut], item.recipe_references)
-            for ref in refs:
-                if ref.recipe_id != recipe_id:
+            # an item can reference the removed recipe and the recipes nested inside it, so check every reference
+            for ref in list(refs):
+                ref_decrement = decrements.get(ref.recipe_id)
+                if ref_decrement is None:
                     continue
 
                 # if the scale is missing we assume it's 1 for backwards compatibility
@@ -610,21 +642,20 @@ class ShoppingListService:
                     ref.recipe_scale = 1
 
                 # Set Quantity
-                if ref.recipe_scale > recipe_decrement:
+                if ref.recipe_scale > ref_decrement:
                     # remove only part of the reference
-                    item.quantity -= recipe_decrement * ref.recipe_quantity
+                    item.quantity -= ref_decrement * ref.recipe_quantity
 
                 else:
                     # remove everything that's left on the reference
                     item.quantity -= ref.recipe_scale * ref.recipe_quantity
 
                 # Set Reference Scale
-                ref.recipe_scale -= recipe_decrement
+                ref.recipe_scale -= ref_decrement
                 if ref.recipe_scale <= 0:
                     item.recipe_references.remove(ref)
 
                 found = True
-                break
 
             if found:
                 # only remove a 0 quantity item if we removed its last recipe reference
