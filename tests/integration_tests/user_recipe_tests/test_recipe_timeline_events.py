@@ -565,3 +565,217 @@ def test_admin_can_modify_and_delete_other_users_timeline_event(
     assert response.json()["subject"] == new_subject
 
     assert api_client.delete(item_url, headers=unique_admin.token).status_code == 200
+
+
+# ======================================================================================================================
+# Deleting a made timeline event updates the household's Last Made
+
+
+def _utc(value: str | datetime) -> datetime:
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _same_moment(value: str | None, expected: datetime | None) -> bool:
+    if value is None or expected is None:
+        return value is None and expected is None
+    return abs(_utc(value) - _utc(expected)) < timedelta(seconds=2)
+
+
+def _new_recipe(api_client: TestClient, user: TestUser) -> dict:
+    response = api_client.post(api_routes.recipes, json={"name": random_string(10)}, headers=user.token)
+    assert response.status_code == 201
+    slug = response.json()
+    response = api_client.get(f"{api_routes.recipes}/{slug}", headers=user.token)
+    assert response.status_code == 200
+    return response.json()
+
+
+def _last_made(api_client: TestClient, user: TestUser, slug: str) -> str | None:
+    response = api_client.get(api_routes.households_self_recipes_recipe_slug(slug), headers=user.token)
+    assert response.status_code == 200
+    return response.json()["lastMade"]
+
+
+def _add_event(api_client: TestClient, user: TestUser, recipe: dict, kind: str, days_ago: int) -> tuple[str, datetime]:
+    """kind: i_made_this | meal_plan | comment. Made events also move Last Made forward, as the app does."""
+    when = datetime.now(UTC) - timedelta(days=days_ago)
+    if kind == "i_made_this":
+        subject, event_type = f"{user.full_name} made this", "comment"
+    elif kind == "meal_plan":
+        subject, event_type = f"recipe.made-this-for-dinner|{user.full_name}", "info"
+    else:
+        subject, event_type = random_string(), "comment"
+
+    response = api_client.post(
+        api_routes.recipes_timeline_events,
+        json={
+            "recipe_id": recipe["id"],
+            "user_id": str(user.user_id),
+            "subject": subject,
+            "event_type": event_type,
+            "timestamp": when.isoformat(),
+        },
+        headers=user.token,
+    )
+    assert response.status_code == 201
+
+    if kind != "comment":
+        current = _last_made(api_client, user, recipe["slug"])
+        if current is None or _utc(current) < when:
+            patched = api_client.patch(
+                api_routes.recipes_slug_last_made(recipe["slug"]),
+                json={"timestamp": when.isoformat()},
+                headers=user.token,
+            )
+            assert patched.status_code == 200
+    return response.json()["id"], when
+
+
+def _delete_event(api_client: TestClient, user: TestUser, event_id: str) -> int:
+    return api_client.delete(api_routes.recipes_timeline_events_item_id(event_id), headers=user.token).status_code
+
+
+def test_deleting_only_made_event_resets_last_made_and_repeat_delete_keeps_it(
+    api_client: TestClient, unique_user: TestUser
+):
+    """TD-1"""
+    recipe = _new_recipe(api_client, unique_user)
+    event_id, when = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+    assert _same_moment(_last_made(api_client, unique_user, recipe["slug"]), when)
+
+    assert _delete_event(api_client, unique_user, event_id) == 200
+    assert _last_made(api_client, unique_user, recipe["slug"]) is None
+
+    assert _delete_event(api_client, unique_user, event_id) == 404
+    assert _last_made(api_client, unique_user, recipe["slug"]) is None
+
+
+def test_deleting_made_event_falls_back_to_latest_remaining(api_client: TestClient, unique_user: TestUser):
+    """TD-2"""
+    # delete the newer of two made events
+    recipe = _new_recipe(api_client, unique_user)
+    _, ten_days = _add_event(api_client, unique_user, recipe, "i_made_this", 10)
+    newer_id, _ = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+    assert _delete_event(api_client, unique_user, newer_id) == 200
+    assert _same_moment(_last_made(api_client, unique_user, recipe["slug"]), ten_days)
+
+    # delete the older of two made events
+    recipe = _new_recipe(api_client, unique_user)
+    older_id, _ = _add_event(api_client, unique_user, recipe, "i_made_this", 10)
+    _, three_days = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+    assert _delete_event(api_client, unique_user, older_id) == 200
+    assert _same_moment(_last_made(api_client, unique_user, recipe["slug"]), three_days)
+
+    # two made events share the latest date: deleting one keeps that date
+    recipe = _new_recipe(api_client, unique_user)
+    _add_event(api_client, unique_user, recipe, "i_made_this", 10)
+    first_id, _ = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+    _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+    latest = _utc(_last_made(api_client, unique_user, recipe["slug"]) or "")
+    assert _delete_event(api_client, unique_user, first_id) == 200
+    remaining = _last_made(api_client, unique_user, recipe["slug"])
+    assert remaining is not None
+    assert abs(_utc(remaining) - latest) < timedelta(days=1)
+
+
+def test_deleting_comment_leaves_last_made_alone(api_client: TestClient, unique_user: TestUser):
+    """TD-3"""
+    recipe = _new_recipe(api_client, unique_user)
+    made_id, made_when = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+    comment_id, _ = _add_event(api_client, unique_user, recipe, "comment", 2)
+
+    assert _delete_event(api_client, unique_user, comment_id) == 200
+    assert _same_moment(_last_made(api_client, unique_user, recipe["slug"]), made_when)
+
+    # the made event goes first, then the comment on another recipe state
+    recipe = _new_recipe(api_client, unique_user)
+    made_id, _ = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+    comment_id, _ = _add_event(api_client, unique_user, recipe, "comment", 2)
+    assert _delete_event(api_client, unique_user, made_id) == 200
+    assert _last_made(api_client, unique_user, recipe["slug"]) is None
+    assert _delete_event(api_client, unique_user, comment_id) == 200
+    assert _last_made(api_client, unique_user, recipe["slug"]) is None
+
+
+def test_deleting_meal_plan_made_event_follows_same_rule(api_client: TestClient, unique_user: TestUser):
+    """TD-4"""
+    # meal plan event and I Made This event on the same day
+    recipe = _new_recipe(api_client, unique_user)
+    plan_id, _ = _add_event(api_client, unique_user, recipe, "meal_plan", 3)
+    _, manual_when = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+    assert _delete_event(api_client, unique_user, plan_id) == 200
+    remaining = _last_made(api_client, unique_user, recipe["slug"])
+    assert remaining is not None
+    assert abs(_utc(remaining) - manual_when) < timedelta(days=1)
+
+    # a lone meal plan event
+    recipe = _new_recipe(api_client, unique_user)
+    plan_id, _ = _add_event(api_client, unique_user, recipe, "meal_plan", 3)
+    assert _delete_event(api_client, unique_user, plan_id) == 200
+    assert _last_made(api_client, unique_user, recipe["slug"]) is None
+
+
+def test_deleting_made_event_changes_only_its_household(
+    api_client: TestClient, unique_user: TestUser, h2_user: TestUser, unique_admin: TestUser
+):
+    """TD-5"""
+    recipe = _new_recipe(api_client, unique_user)
+    _, ten_days = _add_event(api_client, unique_user, recipe, "i_made_this", 10)
+    own_latest_id, _ = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+    _, h2_five_days = _add_event(api_client, h2_user, recipe, "i_made_this", 5)
+    h2_latest_id, h2_two_days = _add_event(api_client, h2_user, recipe, "i_made_this", 2)
+
+    # a user deletes the latest made event of their own household
+    assert _delete_event(api_client, unique_user, own_latest_id) == 200
+    assert _same_moment(_last_made(api_client, unique_user, recipe["slug"]), ten_days)
+    assert _same_moment(_last_made(api_client, h2_user, recipe["slug"]), h2_two_days)
+
+    # an admin deletes the latest made event recorded in the other household
+    assert _delete_event(api_client, unique_admin, h2_latest_id) == 200
+    assert _same_moment(_last_made(api_client, h2_user, recipe["slug"]), h2_five_days)
+    assert _same_moment(_last_made(api_client, unique_user, recipe["slug"]), ten_days)
+
+
+def test_recipe_list_sorted_by_last_made_reorders_after_delete(api_client: TestClient, unique_user: TestUser):
+    """TD-6"""
+    recipes = [_new_recipe(api_client, unique_user) for _ in range(3)]
+    _add_event(api_client, unique_user, recipes[0], "i_made_this", 20)
+    latest_id, _ = _add_event(api_client, unique_user, recipes[0], "i_made_this", 3)
+    _add_event(api_client, unique_user, recipes[1], "i_made_this", 6)
+    _add_event(api_client, unique_user, recipes[2], "i_made_this", 9)
+    ours = [r["slug"] for r in recipes]
+
+    def sorted_slugs() -> list[str]:
+        params = {"orderBy": "last_made", "orderDirection": "desc", "perPage": -1, "page": 1}
+        response = api_client.get(api_routes.recipes, params=params, headers=unique_user.token)
+        assert response.status_code == 200
+        return [item["slug"] for item in response.json()["items"] if item["slug"] in ours]
+
+    assert sorted_slugs() == [ours[0], ours[1], ours[2]]
+    assert _delete_event(api_client, unique_user, latest_id) == 200
+    assert sorted_slugs() == [ours[1], ours[2], ours[0]]
+
+
+def test_two_members_deleting_latest_made_events_end_at_latest_remaining(
+    api_client: TestClient, unique_user: TestUser, unique_admin: TestUser
+):
+    """TD-7"""
+    recipe = _new_recipe(api_client, unique_user)
+    _, ten_days = _add_event(api_client, unique_user, recipe, "i_made_this", 10)
+    five_id, _ = _add_event(api_client, unique_user, recipe, "i_made_this", 5)
+    three_id, _ = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+
+    assert _delete_event(api_client, unique_user, three_id) == 200
+    assert _delete_event(api_client, unique_user, five_id) == 200
+    assert _same_moment(_last_made(api_client, unique_user, recipe["slug"]), ten_days)
+
+
+def test_refused_delete_leaves_last_made_unchanged(api_client: TestClient, unique_user: TestUser, h2_user: TestUser):
+    """TD-8"""
+    recipe = _new_recipe(api_client, unique_user)
+    _add_event(api_client, unique_user, recipe, "i_made_this", 10)
+    event_id, three_days = _add_event(api_client, unique_user, recipe, "i_made_this", 3)
+
+    assert _delete_event(api_client, h2_user, event_id) == 403
+    assert _same_moment(_last_made(api_client, unique_user, recipe["slug"]), three_days)
