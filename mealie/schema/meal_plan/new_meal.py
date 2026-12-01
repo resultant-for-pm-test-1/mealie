@@ -4,7 +4,7 @@ from enum import StrEnum
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from pydantic_core.core_schema import ValidationInfo
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.interfaces import LoaderOption
@@ -46,6 +46,20 @@ class RandomPlanEntryCreate(MealieModel):
     entry_type: PlanEntryType = PlanEntryType.dinner
 
     _validate_end_date = field_validator("end_date")(validate_end_date)
+
+
+class PlanEntryCopyWeek(MealieModel):
+    """Copy every entry of the week starting on `source_start_date` to the week starting on `target_start_date`"""
+
+    source_start_date: date
+    target_start_date: date
+
+    @model_validator(mode="after")
+    def target_differs_from_source(self):
+        if self.source_start_date == self.target_start_date:
+            raise ValueError("The target week must differ from the source week")
+
+        return self
 
 
 class PlanEntryCreate(MealieModel):

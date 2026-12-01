@@ -1,9 +1,11 @@
-from datetime import date
+import threading
+from dataclasses import dataclass, field
+from datetime import date, timedelta
 from functools import cached_property
 from uuid import UUID
 
 from dateutil.tz import tzlocal
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from mealie.core.exceptions import mealie_registered_exceptions
 from mealie.repos.all_repositories import get_repositories
@@ -14,7 +16,13 @@ from mealie.routes._base.mixins import HttpRepo
 from mealie.routes._base.permissions import not_found
 from mealie.schema import mapper
 from mealie.schema.meal_plan import PlanEntryCreate, PlanEntryOut, PlanEntrySave, PlanEntryUpdate
-from mealie.schema.meal_plan.new_meal import PlanEntryPagination, PlanEntryType, RandomPlanEntryCreate
+from mealie.schema.meal_plan.new_meal import (
+    WEEK_ENTRY_LENGTH,
+    PlanEntryCopyWeek,
+    PlanEntryPagination,
+    PlanEntryType,
+    RandomPlanEntryCreate,
+)
 from mealie.schema.meal_plan.plan_rules import PlanRulesDay
 from mealie.schema.recipe.recipe import RecipeOut
 from mealie.schema.response.pagination import PaginationQuery
@@ -33,6 +41,20 @@ MEALPLAN_NOTIFICATION_KEYS: dict[EventOperation, tuple[str, str]] = {
     EventOperation.delete: ("notifications.mealplan-entry-deleted", "notifications.mealplan-range-entry-deleted"),
 }
 """Notification message translation keys per operation, as `(day entry key, date range entry key)`"""
+
+
+@dataclass
+class _WeekCopyGuard:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    users: int = 0
+    finished_copies: int = 0
+
+
+_week_copy_registry_lock = threading.Lock()
+_week_copy_guards: dict[tuple[UUID, date, date], _WeekCopyGuard] = {}
+"""One guard per household, source week and target week while a copy of that week is running or waiting. A request that
+waited on the guard while an identical copy finished adds nothing, so a repeated request cannot add a second set of
+copies. The guards live in this server process."""
 
 
 @controller(router)
@@ -202,6 +224,56 @@ class GroupMealplanController(BaseCrudController):
         )
 
         return result
+
+    @router.post("/copy-week", response_model=list[PlanEntryOut], status_code=201)
+    def copy_week(self, data: PlanEntryCopyWeek):
+        """
+        Copy every entry of the household's meal plan for the week starting on `source_start_date` to the week
+        starting on `target_start_date`. Copies are added next to what the target week already holds; the source week
+        and the shopping lists are not touched.
+        """
+        key = (self.household_id, data.source_start_date, data.target_start_date)
+        with _week_copy_registry_lock:
+            guard = _week_copy_guards.setdefault(key, _WeekCopyGuard())
+            guard.users += 1
+            copies_seen = guard.finished_copies
+
+        try:
+            with guard.lock:
+                if guard.finished_copies != copies_seen:
+                    # an identical copy finished while this request waited
+                    return []
+
+                source_entries = self.repo.get_week_entries(data.source_start_date)
+                if not source_entries:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=self.t("mealplan.nothing-to-copy"),
+                    )
+
+                shift = timedelta(days=(data.target_start_date - data.source_start_date).days)
+                copies = [
+                    PlanEntrySave(
+                        date=data.target_start_date if entry.end_date else entry.date + shift,
+                        end_date=data.target_start_date + WEEK_ENTRY_LENGTH if entry.end_date else None,
+                        entry_type=entry.entry_type,
+                        title=entry.title,
+                        text=entry.text,
+                        recipe_id=entry.recipe_id,
+                        recipe_scale=entry.recipe_scale,
+                        group_id=self.group_id,
+                        user_id=self.user.id,
+                    )
+                    for entry in source_entries
+                ]
+                created = self.repo.create_many(copies)
+                guard.finished_copies += 1
+                return created
+        finally:
+            with _week_copy_registry_lock:
+                guard.users -= 1
+                if guard.users == 0:
+                    _week_copy_guards.pop(key, None)
 
     @router.get("/{item_id}", response_model=PlanEntryOut)
     def get_one(self, item_id: int):
