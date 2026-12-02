@@ -574,6 +574,37 @@ class ShoppingListService:
         updated_list = self.shopping_lists.update(updated_list.id, list_data)
         return updated_list, item_changes
 
+    def _get_recipe_decrements(self, recipe_id: UUID4, recipe_decrement: float) -> dict[UUID4, float]:
+        """
+        Get how much to remove for a recipe and each recipe used inside of it, at any depth
+
+        The amount for an included recipe is its quantity in the recipe using it, times the amount for that recipe.
+        This mirrors how the scale of the included recipe's items was set when the recipe was added.
+        """
+
+        decrements: dict[UUID4, float] = {recipe_id: recipe_decrement}
+
+        group_recipes_repo = get_repositories(
+            self.repos.session, group_id=self.repos.group_id, household_id=None
+        ).recipes
+        recipe = group_recipes_repo.get_one(recipe_id, "id")
+        if recipe is None:
+            return decrements
+
+        def add_included_recipes(ingredients: list[RecipeIngredient], decrement: float, parents: frozenset[UUID4]):
+            for ingredient in ingredients:
+                sub_recipe = ingredient.referenced_recipe
+                # a recipe which includes itself, directly or not, is only handled once
+                if sub_recipe is None or sub_recipe.id is None or sub_recipe.id in parents:
+                    continue
+
+                sub_decrement = (ingredient.quantity or 1) * decrement
+                decrements[sub_recipe.id] = decrements.get(sub_recipe.id, 0) + sub_decrement
+                add_included_recipes(sub_recipe.recipe_ingredient, sub_decrement, parents | {sub_recipe.id})
+
+        add_included_recipes(recipe.recipe_ingredient, recipe_decrement, frozenset({recipe_id}))
+        return decrements
+
     def remove_recipe_ingredients_from_list(
         self, list_id: UUID4, recipe_id: UUID4, recipe_decrement: float = 1
     ) -> tuple[ShoppingListOut, ShoppingListItemsCollectionOut]:
@@ -589,6 +620,10 @@ class ShoppingListService:
         if shopping_list is None:
             raise UnexpectedNone("Shopping list not found, cannot remove recipe ingredients")
 
+        # ingredients of recipes used inside the recipe are stored with a reference to that included recipe,
+        # so they need to be reduced by the same rule, using the amount of the included recipe that was used
+        recipe_decrements = self._get_recipe_decrements(recipe_id, recipe_decrement)
+
         update_items: list[ShoppingListItemUpdateBulk] = []
         delete_items: list[UUID4] = []
         for item in shopping_list.list_items:
@@ -600,8 +635,9 @@ class ShoppingListService:
             found = False
 
             refs = cast(list[ShoppingListItemRecipeRefOut], item.recipe_references)
-            for ref in refs:
-                if ref.recipe_id != recipe_id:
+            for ref in list(refs):
+                ref_decrement = recipe_decrements.get(ref.recipe_id)
+                if ref_decrement is None:
                     continue
 
                 # if the scale is missing we assume it's 1 for backwards compatibility
@@ -610,21 +646,20 @@ class ShoppingListService:
                     ref.recipe_scale = 1
 
                 # Set Quantity
-                if ref.recipe_scale > recipe_decrement:
+                if ref.recipe_scale > ref_decrement:
                     # remove only part of the reference
-                    item.quantity -= recipe_decrement * ref.recipe_quantity
+                    item.quantity -= ref_decrement * ref.recipe_quantity
 
                 else:
                     # remove everything that's left on the reference
                     item.quantity -= ref.recipe_scale * ref.recipe_quantity
 
                 # Set Reference Scale
-                ref.recipe_scale -= recipe_decrement
+                ref.recipe_scale -= ref_decrement
                 if ref.recipe_scale <= 0:
                     item.recipe_references.remove(ref)
 
                 found = True
-                break
 
             if found:
                 # only remove a 0 quantity item if we removed its last recipe reference
